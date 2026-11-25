@@ -27,6 +27,7 @@ from datetime import datetime, timedelta
 # ───────────── 設定（メダルの数字を変えたいときは、ここだけを直す） ─────────────
 FOCUS_SCORE = 90.0          # 「集中の持続」「良い姿勢の合計時間」で数える点数（これ以上）
 FOCUS_GRACE_SECONDS = 1.0   # 上の点数を下回っても、この秒数以内に戻れば途切れ扱いにしない
+RECORD_GAP_SECONDS = 5.0    # 記録（約1秒おき）がこの秒数を超えて飛んだら、離席・測定中とみなす
 MIN_SESSION_RECORDS = 60    # 「回」で数える実績に必要な最低の記録件数（≒1分。短すぎる計測では取れない）
 NOMISS_SCORE = 60.0         # ノーミス: 1回のあいだ一度もこの点数を下回らない
 RECOVER_FROM = 60.0         # 立て直し: この点数を下回ったあと…
@@ -154,10 +155,14 @@ class FocusTracker:
         self.reset()
 
     def reset(self):
+        self.interrupt()
+        self.best = 0.0           # これまでの最長
+
+    def interrupt(self):
+        """今の連続をここで途切れさせる（最長 best は残す）。"""
         self._start = None        # 今の連続の始まり
         self._last_good = None    # 最後に min_score 以上だった時刻
         self._below_since = None  # 下回りはじめた時刻
-        self.best = 0.0           # これまでの最長
 
     def update(self, score, t):
         """1フレーム分を渡す。戻り値は「今の連続の長さ」[秒]。"""
@@ -173,7 +178,7 @@ class FocusTracker:
             if self._below_since is None:
                 self._below_since = t
             elif (t - self._below_since) > self.grace:
-                self._start = self._last_good = self._below_since = None   # 途切れた
+                self.interrupt()
         length = 0.0 if self._start is None else (self._last_good - self._start)
         self.best = max(self.best, length)
         return length
@@ -252,13 +257,17 @@ def compute_stats(rows, sessions=None, has_baseline=False):
     total_good = 0.0
     for sid, recs in sorted(by_session.items()):
         tracker = FocusTracker(good_score, FOCUS_GRACE_SECONDS)
-        t0 = recs[0][0]
+        t0 = prev = recs[0][0]
         for t, v in recs:
+            # 採点不可の間は記録が残らない。飛んだ間を「続いた」と数えないよう、ここで区切る。
+            if (t - prev).total_seconds() > RECORD_GAP_SECONDS:
+                tracker.interrupt()
             tracker.update(v, (t - t0).total_seconds())
+            prev = t
         best_focus = max(best_focus, tracker.best)
         for (t, v), (t_next, _) in zip(recs, recs[1:]):
             if v >= good_score:
-                total_good += min((t_next - t).total_seconds(), 5.0)   # 記録が飛んだ分は数えすぎない
+                total_good += min((t_next - t).total_seconds(), RECORD_GAP_SECONDS)   # 記録が飛んだ分は数えすぎない
 
     # 長さ（分）と日付。
     longest = 0.0
@@ -380,6 +389,13 @@ def _self_test():
                     and "long_gold" not in unlocked_codes(st_long)))
     good_rows = rows_for(1, d1, [95.0] * 3700)                   # 約1時間
     results.append(("良い姿勢の合計(約1時間→銅)", "total_bronze" in unlocked_codes(compute_stats(good_rows))))
+
+    # ⑤-2 離席中は記録が残らない。記録が飛んだ間を「集中の持続」に数えない
+    away = rows_for(1, d1, [95.0] * 40) + rows_for(1, d1 + timedelta(minutes=30), [95.0] * 40)
+    st_away = compute_stats(away)
+    results.append(("離席をはさむと集中の持続は区切られる", st_away["focus"] == 39.0))
+    slow = rows_for(1, d1, [95.0] * 20, step=3)                   # 約10fpsだと記録は3秒おき
+    results.append(("記録が3秒おきでも途切れ扱いにしない", compute_stats(slow)["focus"] == 57.0))
 
     # ⑥ 記録なし・古い記録だけでも落ちない
     results.append(("記録なしでも落ちない", unlocked_codes(compute_stats([], [], False)) == []))

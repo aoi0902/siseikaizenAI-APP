@@ -989,7 +989,13 @@ class AppWindow:
         return bool(self.database.unlock_achievement(self.user_id, code, now))
 
     def _announce(self, codes):
-        """解除した実績を通知する（通知は1つずつ、音は一番豪華な1つだけ鳴らす）。"""
+        """解除した実績を通知する（通知は1つずつ、音は一番豪華な1つだけ鳴らす）。
+
+        記録モード（実験）の間は出さない。通知や音で点数を意識すると、被験者の姿勢が変わるため。
+        解除の記録は残り、ホームの NEW で後から分かる。
+        """
+        if self.recording:
+            return
         best_tier = None
         for code in codes:
             title, tier, threshold = achievements.describe(code)
@@ -1260,6 +1266,20 @@ def _self_test():
     played.clear()
     app._announce(["count_bronze", "score_gold", "first_step"])
     results.append(("まとめて解除しても音は一番豪華な1つだけ", played == ["gold"]))
+
+    # 記録モード中（実験）は、解除を記録するだけで通知も音も出さない
+    played.clear()
+    shown = len(app.toast.messages)
+    app._on_toggle_recording(True)
+    for sec in range(182, 602):
+        app._track_focus(95.0, now=float(sec))
+    results.append(("記録モード中は解除を記録するだけで、通知も音も出さない",
+                    "focus_gold" in db.unlocked_codes()
+                    and played == [] and len(app.toast.messages) == shown))
+    app._on_toggle_recording(False)
+    app._announce(["first_step"])
+    results.append(("記録モードを切ると通知が戻る",
+                    played == ["special"] and len(app.toast.messages) == shown + 1))
 
     # 記録から判定: 計測の回があれば「はじめの一歩」が解除される（通知なしなら音も出ない）
     played.clear()
