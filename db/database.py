@@ -12,6 +12,7 @@ SQL は全部このファイルに閉じ込め、他のファイルは名前の�
   - baseline（基準値）の保存・取得
   - scores（スコア）の保存・取得
   - sessions（計測の回）の開始・終了の記録と取得
+  - achievements（解除した実績）の記録・取得・既読化
   - プレーンなデータ（数値・文字列・dict の一覧）を返す
 
 担わないこと:
@@ -88,7 +89,7 @@ def _connect():
 
 # ── 初期化（冪等） ──
 def ensure_tables():
-    """5 テーブル（users / baseline / scores / sessions / landmarks）を「無ければ作る」。起動のたびに呼んでも壊れない。"""
+    """6 テーブル（users / baseline / scores / sessions / achievements / landmarks）を「無ければ作る」。起動のたびに呼んでも壊れない。"""
     feature_cols = [_check_identifier(c) for c in _feature_columns()]
     # baseline の特徴量カラムを config から組み立てる（REAL・NULL許容）。
     feature_ddl = "".join(f"    {c} REAL,\n" for c in feature_cols)
@@ -137,6 +138,20 @@ def ensure_tables():
                 user_id INTEGER NOT NULL,
                 started_at TEXT NOT NULL,
                 ended_at TEXT,
+                FOREIGN KEY (user_id) REFERENCES users(id)
+            )
+            """
+        )
+        # 解除した実績の記録（同じ実績は1人につき1行だけ）
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS achievements (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                code TEXT NOT NULL,
+                unlocked_at TEXT NOT NULL,
+                seen INTEGER NOT NULL DEFAULT 0,
+                UNIQUE (user_id, code),
                 FOREIGN KEY (user_id) REFERENCES users(id)
             )
             """
@@ -521,6 +536,48 @@ def get_sessions(user_id):
         conn.close()
 
 
+# ── 実績（achievements） ──
+def unlock_achievement(user_id, code, unlocked_at):
+    """実績を1つ解除として記録する。新しく記録できたら True、既に解除済みなら False。"""
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO achievements (user_id, code, unlocked_at) VALUES (?, ?, ?)",
+            (user_id, code, unlocked_at),
+        )
+        conn.commit()
+        return cur.rowcount == 1
+    finally:
+        conn.close()
+
+
+def get_achievements(user_id):
+    """解除済みの実績を解除した順に返す。seen は一覧画面で見たら 1（0 の間は NEW）。"""
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT code, unlocked_at, seen FROM achievements WHERE user_id = ? ORDER BY id ASC",
+            (user_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def mark_achievements_seen(user_id):
+    """未読（NEW）の実績をすべて既読にする。戻り値は既読にした件数。"""
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            "UPDATE achievements SET seen = 1 WHERE user_id = ? AND seen = 0",
+            (user_id,),
+        )
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
 # ── 単体での動作確認（使い捨ての一時DB。本番 posture.db を汚さない） ──
 def _self_test():
     import tempfile
@@ -535,7 +592,7 @@ def _self_test():
     config.USE_FEATURES = ["neck_angle", "trunk_angle"]
     try:
         ensure_tables()
-        print("ensure_tables: 5テーブル作成 OK")
+        print("ensure_tables: 6テーブル作成 OK")
 
         uid = get_or_create_user("テストユーザー")
         uid2 = get_or_create_user("テストユーザー")  # 二度目は作らず同じid
@@ -632,6 +689,22 @@ def _self_test():
         assert sessions[-1]["id"] == sid2 and sessions[-1]["ended_at"] == "2026-06-23 09:10:00"
         assert get_scores(uid)[-1]["session_id"] == sid2
         print("sessions: 開始・終了・スコアの紐づけ OK")
+
+        # 実績: 新しく解除すると True・2回目は False、未読(NEW)→既読にできる
+        first = unlock_achievement(uid, "focus_bronze", "2026-06-24 10:00:00")
+        again = unlock_achievement(uid, "focus_bronze", "2026-06-24 10:05:00")
+        unlock_achievement(uid, "first_step", "2026-06-24 10:06:00")
+        got = get_achievements(uid)
+        assert first is True and again is False and len(got) == 2
+        assert got[0]["code"] == "focus_bronze" and got[0]["unlocked_at"] == "2026-06-24 10:00:00"
+        assert all(r["seen"] == 0 for r in got)
+        assert mark_achievements_seen(uid) == 2 and mark_achievements_seen(uid) == 0
+        assert all(r["seen"] == 1 for r in get_achievements(uid))
+        other = get_or_create_user("別の人")
+        assert get_achievements(other) == []      # 人ごとに分かれている
+        ensure_tables()                            # 再起動を模しても壊れない・消えない
+        assert len(get_achievements(uid)) == 2
+        print("achievements: 解除・重複防止・既読化・人ごとの分離 OK")
 
         print("DB 自己テスト: すべて OK")
     finally:

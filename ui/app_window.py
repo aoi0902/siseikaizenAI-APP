@@ -11,6 +11,7 @@
   - 起動と終了の段取り（ワーカー開始・停止フラグ・join・解放）
   - DB を持ち、スコアを記録させる
   - 計測の回（撮影開始〜停止）の開始・終了を DB に記録させる
+  - 実績の判定を呼び、解除したら記録・通知・音を出させる（判定そのものは core/achievements）
 
 担わないこと:
   - 骨格の描画 → live_view / グラフ → feedback_view
@@ -32,6 +33,7 @@ tkinter からの移行メモ:
 """
 
 import queue
+import time
 from datetime import datetime
 
 # ui/ から実行されても、パッケージ import でも config / core / workers / db を読めるように。
@@ -48,6 +50,8 @@ except ModuleNotFoundError:
 
 from notifier import Notifier
 from pose_worker import PoseWorker
+import achievements
+import achievement_sounds
 
 
 def _load_database():
@@ -156,6 +160,10 @@ class AppWindow:
         self.calib_selector = None  # 使用するキャリブレーション（名前で選ぶ）
         self.manage_list = None     # 管理画面のキャリブ一覧
         self.manage_status = None   # 管理画面の操作結果表示
+        self.achievement_button = None   # ホーム右上の「実績」ボタン
+        self.achievements_page = None    # 実績の一覧画面
+        self.achievements_view = None
+        self.toast = None                # 実績を解除したときの通知
         self.result_queue = None
         self.worker = None
         self.user_id = None
@@ -169,6 +177,8 @@ class AppWindow:
         self.capturing = False    # 撮影（カメラ・ワーカー）が動いているか
         self._reviewing = False   # キャリブの確認・名前入力の画面を開いている間 True
         self._closing = False
+        self.focus_tracker = None  # 「90点以上が途切れず続いた長さ」を数える（撮影中だけ）
+        self._unlocked = set()     # 解除済みの実績コード（メモリ。DB と同じ内容）
 
     # ── 起動 ──
     def start(self):
@@ -181,6 +191,9 @@ class AppWindow:
         self.database.ensure_tables()
         self.user_id = self.database.get_or_create_user(self.user_name)
         self.baseline = self.database.get_latest_baseline(self.user_id)
+        # 解除済みの実績を読み、過去の記録から静かに判定し直す（通知は出さない）。
+        self._unlocked = {r["code"] for r in self.database.get_achievements(self.user_id)}
+        self._evaluate_achievements(notify=False)
 
         # 2. 画面を組み立てる（ホーム画面が最初に見える）。
         self.build_ui()
@@ -208,6 +221,8 @@ class AppWindow:
         # 計測の回を開始する（このあと保存するスコアにこの番号を付ける）。
         started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self.session_id = self.database.start_session(self.user_id, started_at)
+        self.focus_tracker = achievements.FocusTracker(achievements.FOCUS_SCORE,
+                                                       achievements.FOCUS_GRACE_SECONDS)
         self._update_capture_button()
 
     def stop_capture(self):
@@ -219,10 +234,16 @@ class AppWindow:
         self.result_queue = None
         self.capturing = False
         # 計測の回を閉じる（開始していなければ何もしない）。
+        session_closed = False
         if self.session_id is not None:
             ended_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             self.database.end_session(self.session_id, ended_at)
             self.session_id = None
+            session_closed = True
+        self.focus_tracker = None
+        # 回が終わったので、実績を判定する（アプリを閉じる最中は通知を出さず、記録だけ残す）。
+        if session_closed:
+            self._evaluate_achievements(notify=not self._closing)
         # 停止中と分かるよう表示を落ち着かせる。
         if self.score_label is not None:
             self.score_label.setText("撮影停止中")
@@ -276,11 +297,18 @@ class AppWindow:
         self.feedback_page = self._build_feedback_page()
         self.trend_page = self._build_trend_page()
         self.manage_page = self._build_manage_page()
+        self.achievements_page = self._build_achievements_page()
         self.stack.addWidget(self.home_page)
         self.stack.addWidget(self.capture_page)
         self.stack.addWidget(self.feedback_page)
         self.stack.addWidget(self.trend_page)
         self.stack.addWidget(self.manage_page)
+        self.stack.addWidget(self.achievements_page)
+
+        # 実績を解除したときの通知（画面の右下に重ねて出す）。
+        from achievements_view import AchievementToast
+        self.toast = AchievementToast(self.root)
+        self._update_achievement_button()
 
         self.stack.setCurrentWidget(self.home_page)  # 最初はホーム
 
@@ -288,10 +316,21 @@ class AppWindow:
     def _build_home_page(self):
         """撮影・フィードバックを選ぶメニュー画面を作って返す。"""
         from PySide6.QtCore import Qt
-        from PySide6.QtWidgets import QWidget, QVBoxLayout, QLabel, QPushButton
+        from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton
 
         page = QWidget()
         layout = QVBoxLayout(page)
+
+        # 右上に小さく「実績」ボタン（解除した数と、新しく解除したときの NEW を出す）。
+        top_row = QHBoxLayout()
+        top_row.addStretch(1)
+        self.achievement_button = QPushButton("🏅 実績")
+        self.achievement_button.setFont(_ui_font(11))
+        self.achievement_button.setMinimumHeight(32)
+        self.achievement_button.clicked.connect(self.go_achievements)
+        top_row.addWidget(self.achievement_button)
+        layout.addLayout(top_row)
+
         layout.addStretch(1)
 
         title = QLabel(config.WINDOW_TITLE)
@@ -540,6 +579,13 @@ class AppWindow:
         layout.addWidget(btn_home)
         return page
 
+    # ── 実績の一覧画面 ──
+    def _build_achievements_page(self):
+        """実績の一覧画面（表示は achievements_view に任せる）。"""
+        from achievements_view import AchievementsView
+        self.achievements_view = AchievementsView(on_home=self.go_home)
+        return self.achievements_view
+
     # ── 画面遷移 ──
     def go_capture(self):
         """撮影画面へ。カメラを ON にしてから表示する。"""
@@ -563,6 +609,17 @@ class AppWindow:
         if self.manage_status is not None:
             self.manage_status.setText("")
         self.stack.setCurrentWidget(self.manage_page)
+
+    def go_achievements(self):
+        """実績の一覧へ。最新の成績で描き直し、NEW を見せたあとで既読にする。"""
+        rows = self.database.get_achievements(self.user_id)
+        new_codes = {r["code"] for r in rows if not r["seen"]}
+        stats = self._current_stats()
+        if self.achievements_view is not None:
+            self.achievements_view.refresh(rows, stats, new_codes)
+        self.database.mark_achievements_seen(self.user_id)   # 見たので、次からは NEW を出さない
+        self._update_achievement_button()
+        self.stack.setCurrentWidget(self.achievements_page)
 
     def go_home(self):
         """ホーム画面へ。撮影中なら止めてカメラを解放する。"""
@@ -720,6 +777,8 @@ class AppWindow:
         for item in items:
             # 通知判断（採点不可 None も渡す。notifier 側が平均から除外する）。
             self.notifier.update(item.score)
+            # 実績: 90点以上が途切れず続いた長さを数える。
+            self._track_focus(item.score)
 
             # スコア記録は数値のときだけ、かつ間引いて行う（毎フレームは多すぎる）。
             if item.score is not None:
@@ -813,6 +872,7 @@ class AppWindow:
             # 結果メッセージに保存名と採用率を添える（記録用紙と撮影プロトコルの 80% 基準の確認用）。
             message = f"「{name}」として保存しました。" + _frames_text(outcome)
             self._show_calib_result(True, message)
+            self._evaluate_achievements(notify=True)   # キャリブレーション完了の実績
         else:
             self._show_calib_result(False, outcome.message)
         return outcome
@@ -908,6 +968,85 @@ class AppWindow:
             self.trend_label.setText(f"{now:%Y-%m-%d %H:%M} 生成\n\n{text}")
         return text
 
+    # ── 実績（判定は core/achievements、ここは「いつ呼ぶか・記録・通知・音」だけ） ──
+    def _current_stats(self):
+        """今の成績（一覧の「いまの記録」用）。失敗しても一覧は開けるよう、空で返す。"""
+        try:
+            return achievements.compute_stats(
+                self.database.get_scores(self.user_id),
+                self.database.get_sessions(self.user_id),
+                self.database.get_latest_baseline(self.user_id) is not None)
+        except Exception as e:
+            print(f"[実績] 成績の計算に失敗しました: {e}")
+            return {}
+
+    def _unlock(self, code):
+        """実績を1つ解除して記録する。新しく解除できたときだけ True。"""
+        if code in self._unlocked:
+            return False
+        self._unlocked.add(code)
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        return bool(self.database.unlock_achievement(self.user_id, code, now))
+
+    def _announce(self, codes):
+        """解除した実績を通知する（通知は1つずつ、音は一番豪華な1つだけ鳴らす）。"""
+        best_tier = None
+        for code in codes:
+            title, tier, threshold = achievements.describe(code)
+            if tier == "special":
+                text = f"{achievements.TIER_EMOJI[tier]} 実績解除！ {title}"
+            else:
+                text = (f"{achievements.TIER_EMOJI[tier]} 実績解除！ {title} "
+                        f"{achievements.TIER_LABEL[tier]}（{threshold}）")
+            if self.toast is not None:
+                self.toast.show_message(text, tier, achievements.TOAST_MS)
+            if best_tier is None or achievements.TIER_RANK[tier] > achievements.TIER_RANK[best_tier]:
+                best_tier = tier
+        if best_tier is not None:
+            achievement_sounds.play(best_tier)
+
+    def _track_focus(self, score, now=None):
+        """1フレームぶんのスコアで「集中の持続」を数え、到達した段階を解除する。"""
+        if self.focus_tracker is None:
+            return
+        length = self.focus_tracker.update(score, time.monotonic() if now is None else now)
+        new = [c for c in achievements.codes_for("focus", length) if self._unlock(c)]
+        if new:
+            self._announce(new)
+
+    def _evaluate_achievements(self, notify=True):
+        """記録から実績を判定し直す（撮影の終了・キャリブ保存・起動時に呼ぶ）。
+
+        判定は「足す」だけで取り消さない。notify=False のときは記録だけ残して通知しない。
+        失敗しても、アプリ本体は止めない。
+        """
+        try:
+            stats = self._current_stats()
+            if stats:
+                new = [c for c in achievements.unlocked_codes(stats) if self._unlock(c)]
+                if new and notify:
+                    self._announce(new)
+        except Exception as e:
+            print(f"[実績] 判定に失敗しました: {e}")
+        self._update_achievement_button()
+
+    def _update_achievement_button(self):
+        """ホーム右上のボタンに、解除した数と NEW を出す。"""
+        if self.achievement_button is None:
+            return
+        rows = self.database.get_achievements(self.user_id)
+        total = len(achievements.all_codes())
+        text = f"🏅 実績 {len(rows)}/{total}"
+        has_new = any(not r["seen"] for r in rows)
+        if has_new:
+            text += "  NEW"
+        self.achievement_button.setText(text)
+        self.achievement_button.setStyleSheet(
+            "QPushButton {padding: 4px 12px; border: 2px solid #ff5722; border-radius: 6px; "
+            "background: #fff3e0; font-weight: bold;}" if has_new else
+            "QPushButton {padding: 4px 12px; border: 1px solid #bbb; border-radius: 6px; "
+            "background: #fff;}")
+
     # ── 終了 ──
     def on_close(self):
         """停止フラグ → QTimer停止 → ワーカー join → 解放。
@@ -950,6 +1089,9 @@ def _self_test():
             self.saved_scores = []
             self.saved_baselines = []
             self.sessions = []   # 計測の回の記録（開始・終了）
+            self.score_rows = []     # get_scores が返す記録（実績の判定テスト用）
+            self.session_rows = []
+            self.unlocked = []       # 解除した実績 [(コード, 時刻)]
         def ensure_tables(self): pass
         def get_or_create_user(self, name): return 1
         def get_latest_baseline(self, uid):
@@ -957,8 +1099,17 @@ def _self_test():
         def save_score(self, uid, ts, score, deviations=None, landmarks=None, image_size=None,
                        session_id=None):
             self.saved_scores.append((uid, ts, score, deviations, landmarks, image_size, session_id))
-        def get_scores(self, uid, start=None, end=None): return []
-        def get_sessions(self, uid): return []
+        def get_scores(self, uid, start=None, end=None): return self.score_rows
+        def get_sessions(self, uid): return self.session_rows
+        def unlock_achievement(self, uid, code, ts):
+            if code in self.unlocked_codes():
+                return False
+            self.unlocked.append((code, ts))
+            return True
+        def get_achievements(self, uid):
+            return [{"code": c, "unlocked_at": t, "seen": 0} for c, t in self.unlocked]
+        def mark_achievements_seen(self, uid): return 0
+        def unlocked_codes(self): return [c for c, _ in self.unlocked]
         def start_session(self, uid, ts):
             self.sessions.append({"started": ts, "ended": None})
             return len(self.sessions)   # 回の id（1から）
@@ -993,6 +1144,8 @@ def _self_test():
         def is_alive(self): return not self.stopped
 
     results = []
+    played = []
+    achievement_sounds.play = lambda kind: played.append(kind)   # 本物の音は鳴らさない
     db, notifier = FakeDB(), FakeNotifier()
     app = AppWindow(database=db, notifier=notifier, save_score_every=3)
     app.user_id = 1
@@ -1076,6 +1229,45 @@ def _self_test():
                     app.result_queue.empty() and len(notifier.updates) == updates_before
                     and len(db.saved_scores) == scores_before))
     app.result_queue = None
+
+    # ②-2 キャリブ保存で「キャリブレーション完了」が解除される
+    results.append(("キャリブ保存で実績(キャリブレーション完了)が解除される",
+                    "calibrated" in db.unlocked_codes()))
+
+    # ②-3 実績: 集中の持続を数えて解除する
+    class FakeToast:
+        def __init__(self): self.messages = []
+        def show_message(self, text, tier, ms): self.messages.append((text, tier))
+    app.toast = FakeToast()
+    played.clear()
+    app.focus_tracker = achievements.FocusTracker(achievements.FOCUS_SCORE, achievements.FOCUS_GRACE_SECONDS)
+    for sec in range(0, 31):
+        app._track_focus(95.0, now=float(sec))
+    results.append(("90点以上が30秒続くと銅が解除される", "focus_bronze" in db.unlocked_codes()))
+    results.append(("解除で通知と音が出る(銅)",
+                    len(app.toast.messages) == 1 and "実績解除" in app.toast.messages[0][0]
+                    and played == ["bronze"]))
+    app._track_focus(95.0, now=31.0)
+    results.append(("同じ実績は二度解除・通知されない",
+                    db.unlocked_codes().count("focus_bronze") == 1 and len(app.toast.messages) == 1))
+    for sec in range(32, 181):
+        app._track_focus(95.0, now=float(sec))
+    results.append(("3分続くと銀も解除される", "focus_silver" in db.unlocked_codes()))
+    results.append(("1秒以内の下回りがあっても続いたとして数える",
+                    app.focus_tracker.update(85.0, 181.0) > 0 and app.focus_tracker.update(95.0, 181.5) > 180))
+
+    # 複数まとめて解除しても、音は一番豪華な1つだけ
+    played.clear()
+    app._announce(["count_bronze", "score_gold", "first_step"])
+    results.append(("まとめて解除しても音は一番豪華な1つだけ", played == ["gold"]))
+
+    # 記録から判定: 計測の回があれば「はじめの一歩」が解除される（通知なしなら音も出ない）
+    played.clear()
+    db.score_rows = [{"timestamp": "2026-11-20 10:00:00", "score": 80.0, "session_id": 1}]
+    app._evaluate_achievements(notify=False)
+    results.append(("記録から判定して、はじめの一歩が解除される", "first_step" in db.unlocked_codes()))
+    results.append(("通知なしの判定では音を鳴らさない", played == []))
+    app.toast = None
 
     # ③ 撮影ON/OFF: 停止でワーカーを止め、撮影フラグが下りて worker が外れる
     app.capturing = True
