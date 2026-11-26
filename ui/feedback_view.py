@@ -100,17 +100,13 @@ def prepare_sessions(scores, sessions=None, count=_DEFAULT_COUNT):
     ids = sorted(df["session_id"].unique())[-count:]
 
     # 1周目: 各回の開始・終了・長さを決める。
+    # 開始・終了は、最初と最後のスコアの時刻にする(スコアが無い時間は含めない)。
     parts = []
     for sid in ids:
         rows = df[df["session_id"] == sid].sort_values("timestamp")
-        first_ts = rows["timestamp"].iloc[0]
-        last_ts = rows["timestamp"].iloc[-1]
-        meta = meta_by_id.get(int(sid)) or {}
-        started = pd.to_datetime(meta["started_at"]) if meta.get("started_at") else first_ts
-        ended = pd.to_datetime(meta["ended_at"]) if meta.get("ended_at") else last_ts
-        started = min(started, first_ts)   # スコアが開始より前になることは無いが念のため
-        ended = max(ended, last_ts)        # 終了が空・古い場合は最後のスコアまで広げる
-        span = max((ended - started).total_seconds(), 1.0)   # 長さ0でも幅を持たせる
+        started = rows["timestamp"].iloc[0]  # 最初のスコアの時刻
+        ended = rows["timestamp"].iloc[-1]  # 最後のスコアの時刻
+        span = max((ended - started).total_seconds(), 1.0)  # 長さ0でも幅を持たせる
         parts.append({"rows": rows, "started": started, "ended": ended, "span": span})
 
     # 2周目: 回のあいだを少しだけ空けて、左から順に並べる。
