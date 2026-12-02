@@ -12,7 +12,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 # ── カメラ設定（core/capture.py が参照） ──
-CAMERA_INDEX = 1       # 使うカメラの番号。0=内蔵 / 1=外付け webカメラ
+CAMERA_INDEX = 0       # 使うカメラの番号。0=内蔵 / 1=外付け webカメラ
 FRAME_WIDTH = 1280     # 希望する横解像度[px]（実験Bの手動計測の精度のため 1280x720。撮影プロトコル準拠）
 FRAME_HEIGHT = 720     # 希望する縦解像度[px]
 TARGET_FPS = 30        # 希望するフレームレート[fps]

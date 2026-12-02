@@ -364,24 +364,25 @@ def _self_test():
                 and parts[1]["ys"] == [85.0, 90.0])
     results.append(("回ごとに分かれ、スコアがそのまま並ぶ(古い記録は除外)", ok_split))
 
-    # ② 回の中は開始からの秒数、回のあいだは詰めて少しだけ空く
-    ok_x = (parts[0]["xs"][0] == 5.0 and parts[0]["x1"] == 600.0
+    # ② 回の中は最初のスコアからの秒数（スコアが無い時間は含めない）、回のあいだは詰めて少しだけ空く
+    ok_x = (parts[0]["xs"][0] == 0.0 and parts[0]["x1"] == 590.0         # 最初〜最後のスコア＝590秒
             and parts[1]["x0"] > parts[0]["x1"]
-            and parts[1]["x0"] < parts[0]["x1"] + 60          # 1日空いても数十秒しか空かない
-            # 2回目は短い（120秒）ので、最低限の幅まで広がる。中の点も同じ割合で広がる。
-            and abs(parts[1]["xs"][0] - (parts[1]["x0"] + 10.0 * (parts[1]["x1"] - parts[1]["x0"]) / 120.0)) < 1e-6)
+            and parts[1]["x0"] < parts[0]["x1"] + 60                      # 1日空いても数十秒しか空かない
+            # 2回目は短い（50秒）ので、最低限の幅まで広がる。最初の点は左端、最後の点は右端に来る。
+            and parts[1]["xs"][0] == parts[1]["x0"]
+            and abs(parts[1]["xs"][-1] - parts[1]["x1"]) < 1e-6)
     results.append(("回の中は実時間・回のあいだは詰める", ok_x))
 
-    # ③ 左端は最初の開始、右端は最後の終了
-    ok_ends = (parts[0]["started"] == pd.Timestamp(t1)
-               and parts[-1]["ended"] == pd.Timestamp(t2 + timedelta(seconds=120)))
-    results.append(("左端=最初の開始 / 右端=最後の終了", ok_ends))
+    # ③ 左端は最初のスコアの時刻、右端は最後のスコアの時刻（スコアが無い時間は含めない）
+    ok_ends = (parts[0]["started"] == pd.Timestamp(t1 + timedelta(seconds=5))
+               and parts[-1]["ended"] == pd.Timestamp(t2 + timedelta(seconds=60)))
+    results.append(("左端=最初のスコア / 右端=最後のスコアの時刻", ok_ends))
 
     # ③' 目盛り: 左端=開始 / 区切り=前の終了と次の開始(2行) / 右端=終了
     fv.refresh()
     texts = [t.get_text() for t in fv._ax.get_xticklabels()]
     results.append(("区切りに前の終了と次の開始が出る",
-                    texts == ["10/29 10:00", "10/29 10:10\n10/30 09:00", "10/30 09:02"]))
+                    texts == ["10/29 10:00", "10/29 10:09\n10/30 09:00", "10/30 09:01"]))
 
     # ④ 終了が空の回（落ちた回）は、最後のスコアの時刻が終了になる
     open_sessions = [{"id": 1, "started_at": stamp(t1), "ended_at": None},
@@ -415,16 +416,17 @@ def _self_test():
         {"timestamp": stamp(t1 + timedelta(seconds=100)), "score": 70.0, "session_id": 1},
         {"timestamp": stamp(t1 + timedelta(seconds=9000)), "score": 80.0, "session_id": 1},
         {"timestamp": stamp(t2 + timedelta(seconds=30)), "score": 60.0, "session_id": 2},
+        {"timestamp": stamp(t2 + timedelta(seconds=60)), "score": 65.0, "session_id": 2},
     ]
     long_short_sessions = [
         {"id": 1, "started_at": stamp(t1), "ended_at": stamp(t1 + timedelta(seconds=10000))},
         {"id": 2, "started_at": stamp(t2), "ended_at": stamp(t2 + timedelta(seconds=60))},
     ]
     ls = fv._prepare(long_short, long_short_sessions)
-    total_real = 10000.0 + 60.0
+    total_real = 8900.0 + 30.0     # 1回目は100〜9000秒の8900秒、2回目は30〜60秒の30秒
     ok_min = ((ls[1]["x1"] - ls[1]["x0"]) >= total_real * _MIN_SPAN_RATIO - 1e-6
-              and ls[1]["x0"] <= ls[1]["xs"][0] <= ls[1]["x1"]
-              and abs((ls[1]["xs"][0] - ls[1]["x0"]) / (ls[1]["x1"] - ls[1]["x0"]) - 0.5) < 1e-6)
+              and abs(ls[1]["xs"][0] - ls[1]["x0"]) < 1e-6        # 最初の点は左端、最後の点は右端
+              and abs(ls[1]["xs"][1] - ls[1]["x1"]) < 1e-6)
     results.append(("短い回は最低限の幅まで広げる(点の位置関係は保つ)", ok_min))
 
     # ⑧ 描画が通る（別窓を開かない）／1回・1件だけでも描ける

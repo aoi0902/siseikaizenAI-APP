@@ -499,6 +499,7 @@ class AppWindow:
         """生成ボタン＋フィードバック文＋ホームへ戻るボタンを作って返す。"""
         from PySide6.QtCore import Qt
         from PySide6.QtWidgets import QWidget, QVBoxLayout, QLabel, QPushButton
+        import trend
 
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -506,7 +507,7 @@ class AppWindow:
         title = QLabel("傾向フィードバック")
         title.setFont(_ui_font(18, bold=True))
         layout.addWidget(title)
-        layout.addWidget(QLabel(f"直近{config.TREND_DAYS}日間の記録から、姿勢のクセを読み取ります。"))
+        layout.addWidget(QLabel(f"直近{trend.SESSIONS}回の計測から、姿勢のクセを読み取ります。"))
 
         btn_generate = QPushButton("フィードバックを生成")
         btn_generate.setFont(_ui_font(14))
@@ -955,12 +956,10 @@ class AppWindow:
         （DB に触るのはメインだけ、という方針もそのまま守れる）。
         """
         import trend
-        from datetime import timedelta
 
         now = datetime.now()
-        # 比較に使う「前の期間」まで含めて読む（それより古い記録は読まない）。
-        start = (now - timedelta(days=2 * config.TREND_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
-        rows = self.database.get_scores(self.user_id, start=start)
+        # 直近の回と、その前の回を取り出すのは trend 側。ここでは記録を全部渡す。
+        rows = self.database.get_scores(self.user_id)
         text = trend.generate(rows, now)
         if self.trend_avg_view is not None:
             self.trend_avg_view.refresh()
